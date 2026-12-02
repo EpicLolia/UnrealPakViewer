@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UnrealPakViewer · IoStore 块索引</title>
+<style>
+  :root { color-scheme: dark; font: 16px/1.55 system-ui, sans-serif; background: #12191e; color: #e2ebea }
+  body { max-width: 65rem; margin: 7vh auto; padding: 0 1.2rem }
+  h1 { font-size: clamp(2rem, 5vw, 3.5rem); letter-spacing: -.04em; margin: 0 }
+  header p, #status { color: #b4c7c5 }
+  input, button { font: inherit }
+  input::file-selector-button, button { background: #a9e4ce; border: 0; border-radius: .25rem; color: #102f24; padding: .4rem .85rem; margin-right: .5rem; cursor: pointer }
+  button:disabled { opacity: .45 }
+  section { overflow-x: auto }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums }
+  td, th { padding: .4rem .7rem; text-align: right; border-bottom: 1px solid #334348 }
+  td:first-child, th:first-child { text-align: left; font-family: monospace }
+  nav { display: flex; gap: .6rem; align-items: center; margin: 1rem 0 }
+  [hidden] { display: none }
+</style>
+<main>
+  <header><h1>IoStore 块索引</h1><p>选择本机的 .utoc 文件，查看块 ID、类型和未压缩逻辑范围。</p></header>
+  <input id="file" aria-label="选择 IoStore 索引" type="file" accept=".utoc">
+  <p id="status" role="status">等待选择文件</p>
+  <section id="results" hidden>
+    <nav aria-label="索引翻页"><button id="prev">上一页</button><span id="range"></span><button id="next">下一页</button></nav>
+    <table><thead><tr><th>块 ID</th><th>类型编号</th><th>逻辑偏移（字节）</th><th>逻辑大小（字节）</th></tr></thead><tbody></tbody></table>
+  </section>
+</main>
+<script src="./PakViewerWeb.js"></script>
+<script type="module" src="./viewer.js"></script>
+</html>
