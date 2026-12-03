@@ -51,7 +51,7 @@ protected:
 	TArray<FDisplayNameEntryId> GlobalNameMap;
 	TArray<FContainerInfo> StoreContainers;
 	TArray<FStorePackageInfo> PackageInfos;
-	TMap<FString, int32> FileToPackageIndex;
+	TMap<const FPakFileEntry*, int32> FileToPackageIndex;
 
 	TArray<FString> DefaultAESKeys;
 
@@ -59,6 +59,7 @@ protected:
 	TArray<TFuture<void>> ExtractThread;
 	FThreadSafeBool IsStopExtract;
 	FString ExtractOutputPath;
+	int32 ExtractThreadCount = DEFAULT_EXTRACT_THREAD_COUNT;
 
 	TMap<FPackageObjectIndex, FScriptObjectDesc> ScriptObjectByGlobalIdMap;
 	TMap<uint64, FIoStoreTocResourceInfo> TocResources;

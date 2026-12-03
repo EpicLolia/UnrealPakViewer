@@ -57,7 +57,7 @@ bool FFolderAnalyzer::LoadPakFiles(const TArray<FString>& InPakPaths, const TArr
 
 	// Save pak sumary
 	Summary->MountPoint = InPakPath;
-	FMemory::Memset(&Summary->PakInfo, 0, sizeof(Summary->PakInfo));
+	Summary->PakInfo.Version = 0;
 	Summary->PakFilePath = InPakPath;
 
 	ShutdownAssetParseWorker();

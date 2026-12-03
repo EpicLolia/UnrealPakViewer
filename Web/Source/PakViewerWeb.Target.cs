@@ -11,12 +11,12 @@ public class PakViewerWebTarget : TargetRules
         LinkType = TargetLinkType.Monolithic;
         LaunchModuleName = "PakViewerWeb";
         bCompileAgainstEngine = false;
-        bCompileAgainstCoreUObject = false;
-        bCompileAgainstApplicationCore = false;
+        bCompileAgainstCoreUObject = true;
+        bCompileAgainstApplicationCore = true;
         bBuildWithEditorOnlyData = false;
         bBuildDeveloperTools = false;
         bCompileICU = false;
         bIsBuildingConsoleApplication = true;
-        WasmPlatform.ExtraLinkArgs = "-sEXPORTED_RUNTIME_METHODS=HEAPU8,UTF8ToString";
+        WasmPlatform.ExtraLinkArgs = "-sEXPORTED_RUNTIME_METHODS=HEAPU8,UTF8ToString,FS,callMain,ccall";
     }
 }

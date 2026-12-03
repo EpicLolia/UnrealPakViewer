@@ -20,16 +20,17 @@ FUnrealAnalyzer::~FUnrealAnalyzer()
 
 bool FUnrealAnalyzer::LoadPakFiles(const TArray<FString>& InPakPaths, const TArray<FString>& InDefaultAESKeys, int32 ContainerStartIndex)
 {
+	Reset();
 	bool bResult = true;
 
-	if (PakAnalyzer)
+	if (InPakPaths.ContainsByPredicate([](const FString& Path) { return Path.EndsWith(TEXT(".pak")); }))
 	{
 		bResult &= PakAnalyzer->LoadPakFiles(InPakPaths, InDefaultAESKeys);
 		PakTreeRoots = PakAnalyzer->GetPakTreeRootNode();
 		PakFileSummaries = PakAnalyzer->GetPakFileSumary();
 	}
 	
-	if (IoStoreAnalyzer)
+	if (InPakPaths.ContainsByPredicate([](const FString& Path) { return Path.EndsWith(TEXT(".ucas")); }))
 	{
 		bResult &= IoStoreAnalyzer->LoadPakFiles(InPakPaths, InDefaultAESKeys, PakAnalyzer ? PakAnalyzer->GetPakFileSumary().Num() : 0);
 		PakTreeRoots += IoStoreAnalyzer->GetPakTreeRootNode();
@@ -43,14 +44,19 @@ bool FUnrealAnalyzer::LoadPakFiles(const TArray<FString>& InPakPaths, const TArr
 
 void FUnrealAnalyzer::ExtractFiles(const FString& InOutputPath, TArray<FPakFileEntryPtr>& InFiles)
 {
-	if (IoStoreAnalyzer)
+	TArray<FPakFileEntryPtr> PakFiles, IoFiles;
+	for (const FPakFileEntryPtr& File : InFiles)
 	{
-		IoStoreAnalyzer->ExtractFiles(InOutputPath, InFiles);
+		(File->OwnerPakIndex < PakAnalyzer->GetPakFileSumary().Num() ? PakFiles : IoFiles).Add(File);
+	}
+	if (!IoFiles.IsEmpty())
+	{
+		IoStoreAnalyzer->ExtractFiles(InOutputPath, IoFiles);
 	}
 
-	if (PakAnalyzer)
+	if (!PakFiles.IsEmpty())
 	{
-		PakAnalyzer->ExtractFiles(InOutputPath, InFiles);
+		PakAnalyzer->ExtractFiles(InOutputPath, PakFiles);
 	}
 }
 
@@ -82,6 +88,7 @@ void FUnrealAnalyzer::SetExtractThreadCount(int32 InThreadCount)
 
 void FUnrealAnalyzer::Reset()
 {
+	FBaseAnalyzer::Reset();
 	if (IoStoreAnalyzer)
 	{
 		IoStoreAnalyzer->Reset();

@@ -14,6 +14,13 @@
 
 #include "PakFileEntry.h"
 
+#if PLATFORM_WASM
+#include "IO/IoStore.h"
+struct FIoStoreTocResourceInfo : public FIoStoreTocResource
+{
+    int64 TocFileSize = 0;
+};
+#else
 /**
  * I/O store container format version
  */
@@ -247,6 +254,8 @@ struct FIoStoreTocResourceInfo
 	}
 };
 
+
+#endif
 
 struct FScriptObjectDesc
 {

@@ -4,10 +4,12 @@ async function GetRuntime() {
   if (!globalThis.crossOriginIsolated) {
     throw new Error('此站点需要 HTTPS 或 localhost，并配置 COOP 和 COEP 响应头。');
   }
-  runtime ??= globalThis.createUEModule({ noInitialRun: true }).catch((error) => {
-    runtime = undefined;
-    throw error;
-  });
+  runtime ??= globalThis
+    .createUEModule({ locateFile: (name, prefix) => prefix + (name.endsWith('.wasm') ? 'PakViewerWeb.wasm' : name), noInitialRun: true })
+    .catch((error) => {
+      runtime = undefined;
+      throw error;
+    });
   return runtime;
 }
 

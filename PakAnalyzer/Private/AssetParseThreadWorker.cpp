@@ -1,5 +1,6 @@
 #include "AssetParseThreadWorker.h"
 
+#include "Algo/Reverse.h"
 #include "Async/ParallelFor.h"
 #include "HAL/CriticalSection.h"
 #include "HAL/FileManager.h"
@@ -28,10 +29,10 @@ public:
 	{
 	}
 
-	FArchive& operator<<(FName& InName)
+	FArchive& operator<<(FName& InName) override
 	{
 		FArchive& Ar = *this;
-		int32 NameIndex;
+		int32 NameIndex = INDEX_NONE;
 		Ar << NameIndex;
 		int32 Number = 0;
 		Ar << Number;
@@ -48,28 +49,51 @@ public:
 		return Ar;
 	}
 
+#if PLATFORM_WASM && !WITH_EDITORONLY_DATA
+	// The runtime summary reader omits the editor-only persistent GUIDs
+	// between the thumbnail/type hierarchy fields and the generation table.
+	// Consume those bytes when browsing an uncooked package.
+	FPackageFileSummary* ReadingSummary = nullptr;
+	int64 PersistentGuidOffset = -1;
+	void Serialize(void* Data, int64 Count) override
+	{
+		if (ReadingSummary && Tell() == PersistentGuidOffset)
+		{
+			const bool bHasOwnerGuid = ReadingSummary->GetFileVersionUE() < VER_UE4_NON_OUTER_PACKAGE_IMPORT;
+			Seek(Tell() + sizeof(FGuid) * (bHasOwnerGuid ? 2 : 1));
+			PersistentGuidOffset = -1;
+		}
+		FMemoryReader::Serialize(Data, Count);
+		if (!ReadingSummary || IsFilterEditorOnly()) return;
+		const auto Version = ReadingSummary->GetFileVersionUE();
+		const int32* LastOffset = Version >= EUnrealEngineObjectUE5Version::IMPORT_TYPE_HIERARCHIES
+			? &ReadingSummary->ImportTypeHierarchiesOffset : &ReadingSummary->ThumbnailTableOffset;
+		if (Data == LastOffset && Version >= VER_UE4_ADDED_PACKAGE_OWNER)
+		{
+			PersistentGuidOffset = Tell() + (Version < EUnrealEngineObjectUE5Version::PACKAGE_SAVED_HASH ? sizeof(FGuid) : 0);
+		}
+	}
+#endif
+
 protected:
 	const TArray<FNameEntryId>& NameMap;
 };
 
-template<class T>
-FString FindFullPath(const TArray<T>& InMaps, int32 Index, const FString& InPathSpliter = TEXT("/"))
+static FString FindFullPath(const TArray<FObjectImport>& Imports, const TArray<FObjectExport>& Exports, FPackageIndex Index, const TCHAR* Separator)
 {
-	if (!InMaps.IsValidIndex(Index))
+	TArray<FString> Parts;
+	while (!Index.IsNull())
 	{
-		return TEXT("Invalid");
+		if (Parts.Num() >= Imports.Num() + Exports.Num()) return TEXT("Invalid");
+		const FObjectResource* Object;
+		if (Index.IsImport() && Imports.IsValidIndex(Index.ToImport())) Object = &Imports[Index.ToImport()];
+		else if (Index.IsExport() && Exports.IsValidIndex(Index.ToExport())) Object = &Exports[Index.ToExport()];
+		else return TEXT("Invalid");
+		Parts.Add(Object->ObjectName.ToString());
+		Index = Object->OuterIndex;
 	}
-
-	const T& Object = InMaps[Index];
-	FString ObjectPath = Object.ObjectName.ToString();
-
-	if (!Object.OuterIndex.IsNull())
-	{
-		const FString ParentObjectPath = FindFullPath(InMaps, Object.OuterIndex.IsImport() ? Object.OuterIndex.ToImport() : Object.OuterIndex.ToExport(), InPathSpliter);
-		ObjectPath = ParentObjectPath + InPathSpliter + ObjectPath;
-	}
-
-	return ObjectPath;
+	Algo::Reverse(Parts);
+	return FString::Join(Parts, Separator);
 }
 
 FAssetParseThreadWorker::FAssetParseThreadWorker()
@@ -183,32 +207,37 @@ uint32 FAssetParseThreadWorker::Run()
 			FAssetParseMemoryReader Reader(NameMap, FileBuffer);
 
 			// Serialize summary
+#if PLATFORM_WASM && !WITH_EDITORONLY_DATA
+			Reader.ReadingSummary = &File->AssetSummary->PackageSummary;
+#endif
 			Reader << File->AssetSummary->PackageSummary;
+#if PLATFORM_WASM && !WITH_EDITORONLY_DATA
+			Reader.ReadingSummary = nullptr;
+#endif
 			
-			Reader.Seek(0);
-			int32 Tag = 0;
-			Reader << Tag;
-			if (Tag == PACKAGE_FILE_TAG_SWAPPED)
+			const FPackageFileSummary& PackageHeader = File->AssetSummary->PackageSummary;
+			if (Reader.IsError() || (PackageHeader.Tag != PACKAGE_FILE_TAG && PackageHeader.Tag != PACKAGE_FILE_TAG_SWAPPED)
+				|| PackageHeader.IsFileVersionTooOld() || PackageHeader.IsFileVersionTooNew())
 			{
-				if (Reader.ForceByteSwapping())
-				{
-					Reader.SetByteSwapping(false);
-				}
-				else
-				{
-					Reader.SetByteSwapping(true);
-				}
+				File->AssetSummary.Reset();
+				return;
 			}
-
-			int32 LegacyFileVersion = -8;
-			Reader << LegacyFileVersion;
-
-			if (LegacyFileVersion >= -7)
+			Reader.SetUEVer(PackageHeader.GetFileVersionUE());
+			Reader.SetLicenseeUEVer(PackageHeader.GetFileVersionLicenseeUE());
+			Reader.SetCustomVersions(PackageHeader.GetCustomVersionContainer());
+			Reader.SetFilterEditorOnly((PackageHeader.GetPackageFlags() & PKG_FilterEditorOnly) != 0);
+			Reader.SetUseUnversionedPropertySerialization((PackageHeader.GetPackageFlags() & PKG_UnversionedProperties) != 0);
+			auto ValidTable = [&](int32 Count, int32 Offset, int32 MinimumSize)
 			{
-				// UE4 pak
-				Reader.SetUEVer(FPackageFileVersion(VER_LATEST_ENGINE_UE4, EUnrealEngineObjectUE5Version::INITIAL_VERSION));
+				return Count == 0 || (Count > 0 && Offset >= 0 && int64(Offset) + int64(Count) * MinimumSize <= FileBuffer.Num());
+			};
+			if (!ValidTable(PackageHeader.NameCount, PackageHeader.NameOffset, 4) ||
+				!ValidTable(PackageHeader.ImportCount, PackageHeader.ImportOffset, 16) ||
+				!ValidTable(PackageHeader.ExportCount, PackageHeader.ExportOffset, 16))
+			{
+				File->AssetSummary.Reset();
+				return;
 			}
-			
 			// Serialize Names
 			const int32 NameCount = File->AssetSummary->PackageSummary.NameCount;
 			if (NameCount > 0)
@@ -222,16 +251,10 @@ uint32 FAssetParseThreadWorker::Run()
 			for (int32 i = 0; i < NameCount; ++i)
 			{
 				Reader << NameEntry;
-				NameMap.Emplace(FName(NameEntry).GetDisplayIndex());
-
-				if (NameEntry.bIsWide)
-				{
-					File->AssetSummary->Names.Add(MakeShared<FName>(NameEntry.WideName));
-				}
-				else
-				{
-					File->AssetSummary->Names.Add(MakeShared<FName>(NameEntry.AnsiName));
-				}
+				if (Reader.IsError()) { File->AssetSummary.Reset(); return; }
+				const FName Name(NameEntry);
+				NameMap.Emplace(Name.GetDisplayIndex());
+				File->AssetSummary->Names.Add(MakeShared<FName>(Name));
 			}
 			File->AssetSummary->Names.Shrink();
 
@@ -242,6 +265,7 @@ uint32 FAssetParseThreadWorker::Run()
 			for (int32 i = 0; i < File->AssetSummary->PackageSummary.ExportCount; ++i)
 			{
 				Reader << Exports[i];
+				if (Reader.IsError()) { File->AssetSummary.Reset(); return; }
 
 				FObjectExportPtrType ExportEx = MakeShared<FObjectExportEx>();
 				ExportEx->Index = i;
@@ -263,6 +287,7 @@ uint32 FAssetParseThreadWorker::Run()
 			for (int32 i = 0; i < File->AssetSummary->PackageSummary.ImportCount; ++i)
 			{
 				Reader << Imports[i];
+				if (Reader.IsError()) { File->AssetSummary.Reset(); return; }
 
 				FObjectImportPtrType ImportEx = MakeShared<FObjectImportEx>();
 				ImportEx->Index = i;
@@ -285,7 +310,7 @@ uint32 FAssetParseThreadWorker::Run()
 			{
 				const FObjectExport& Export = Exports[i];
 				FObjectExportPtrType& ExportEx = File->AssetSummary->ObjectExports[i];
-				ExportEx->ObjectPath = *FindFullPath(Exports, i, TEXT("."));
+				ExportEx->ObjectPath = *FindFullPath(Imports, Exports, FPackageIndex::FromExport(i), TEXT("."));
 
 				ParseObjectName(Imports, Exports, Export.ClassIndex, ExportEx->ClassName);
 				ParseObjectName(Imports, Exports, Export.TemplateIndex, ExportEx->TemplateObject);
@@ -331,7 +356,7 @@ uint32 FAssetParseThreadWorker::Run()
 				const FObjectImport& Import = Imports[i];
 				FObjectImportPtrType& ImportEx = File->AssetSummary->ObjectImports[i];
 
-				ImportEx->ObjectPath = *FindFullPath(Imports, i);
+				ImportEx->ObjectPath = *FindFullPath(Imports, Exports, FPackageIndex::FromImport(i), TEXT("/"));
 
 				if (bFillDependency && Import.ClassName == "Package" && !ImportEx->ObjectPath.ToString().StartsWith(TEXT("/Script")))
 				{
@@ -509,7 +534,13 @@ void FAssetParseThreadWorker::StartParse(TArray<FPakFileEntryPtr>& InFiles, TArr
 	Files = MoveTemp(InFiles);
 	Summaries = MoveTemp(InSummaries);
 
+#if PLATFORM_WASM
+	// The browser host already runs off the UI thread. Complete the parallel
+	// parse before publishing the catalog so the next request sees stable data.
+	Run();
+#else
 	Thread = FRunnableThread::Create(this, TEXT("AssetParseThreadWorker"), 0, EThreadPriority::TPri_Highest);
+#endif
 }
 
 bool FAssetParseThreadWorker::ParseObjectName(const TArray<FObjectImport>& Imports, const TArray<FObjectExport>& Exports, FPackageIndex Index, FName& OutObjectName)

@@ -1,32 +1,92 @@
 <!doctype html>
 <html lang="zh-CN">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>UnrealPakViewer · IoStore 块索引</title>
-<style>
-  :root { color-scheme: dark; font: 16px/1.55 system-ui, sans-serif; background: #12191e; color: #e2ebea }
-  body { max-width: 65rem; margin: 7vh auto; padding: 0 1.2rem }
-  h1 { font-size: clamp(2rem, 5vw, 3.5rem); letter-spacing: -.04em; margin: 0 }
-  header p, #status { color: #b4c7c5 }
-  input, button { font: inherit }
-  input::file-selector-button, button { background: #a9e4ce; border: 0; border-radius: .25rem; color: #102f24; padding: .4rem .85rem; margin-right: .5rem; cursor: pointer }
-  button:disabled { opacity: .45 }
-  section { overflow-x: auto }
-  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums }
-  td, th { padding: .4rem .7rem; text-align: right; border-bottom: 1px solid #334348 }
-  td:first-child, th:first-child { text-align: left; font-family: monospace }
-  nav { display: flex; gap: .6rem; align-items: center; margin: 1rem 0 }
-  [hidden] { display: none }
-</style>
-<main>
-  <header><h1>IoStore 块索引</h1><p>选择本机的 .utoc 文件，查看块 ID、类型和未压缩逻辑范围。</p></header>
-  <input id="file" aria-label="选择 IoStore 索引" type="file" accept=".utoc">
-  <p id="status" role="status">等待选择文件</p>
-  <section id="results" hidden>
-    <nav aria-label="索引翻页"><button id="prev">上一页</button><span id="range"></span><button id="next">下一页</button></nav>
-    <table><thead><tr><th>块 ID</th><th>类型编号</th><th>逻辑偏移（字节）</th><th>逻辑大小（字节）</th></tr></thead><tbody></tbody></table>
-  </section>
-</main>
-<script src="./PakViewerWeb.js"></script>
-<script type="module" src="./viewer.js"></script>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="./viewer.css" />
+    <title>UnrealPakViewer</title>
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>UnrealPakViewer</h1>
+        <div class="toolbar">
+          <label class="action">打开容器<input id="file" type="file" accept=".pak,.utoc,.ucas" multiple /></label>
+          <label class="action secondary">打开 Cooked 目录<input id="folder" type="file" webkitdirectory multiple /></label>
+          <label class="action secondary">扫描容器目录<input id="scan" type="file" webkitdirectory multiple /></label>
+          <select id="recent" aria-label="最近打开">
+            <option value="">最近打开</option>
+          </select>
+          <label class="action secondary" id="registryLabel" hidden>加载注册表<input id="registry" type="file" accept=".bin" /></label>
+        </div>
+      </header>
+      <p class="hint">拖入本地 Pak，或一组 IoStore 容器和分区；有 global.utoc / global.ucas 时请一同选择。单独打开 .utoc 可浏览块索引。</p>
+      <p id="status" role="status">等待选择文件</p>
+      <section id="results" hidden>
+        <div id="tools" hidden>
+          <div class="toolbar">
+            <select id="mode" aria-label="视图">
+              <option value="list">文件列表</option>
+              <option value="tree">目录树</option></select
+            ><select id="owner" multiple size="3" title="按 Ctrl 或 Shift 多选" aria-label="容器"></select
+            ><select id="class" multiple size="3" title="按 Ctrl 或 Shift 多选" aria-label="资产类型"></select
+            ><input id="search" type="search" placeholder="搜索路径" aria-label="搜索路径" />
+            <details id="columns">
+              <summary>显示列</summary>
+              <button id="allColumns">显示所有列</button>
+              <div></div>
+            </details>
+          </div>
+          <details>
+            <summary>容器摘要</summary>
+            <div id="summary"></div>
+          </details>
+          <div id="treebar" hidden>
+            <button id="up">上一级</button><strong id="location"></strong>
+            <div id="folders"></div>
+            <details open>
+              <summary>目录占用</summary>
+              <div id="usage"></div>
+            </details>
+          </div>
+          <div class="toolbar">
+            <button id="selectAll">选择当前结果</button><button id="clear">清除选择</button><button id="json">导出 JSON</button
+            ><button id="csv">导出 CSV</button
+            ><select id="copyField" aria-label="复制内容">
+              <option value="">所有显示列</option>
+              <option value="json">JSON</option></select
+            ><button id="copy">复制</button> <label>提取线程 <input id="threads" type="number" min="1" max="8" value="4" /></label
+            ><button id="extract">提取文件</button><button id="toDisk" hidden>提取到目录</button><button id="cancel" hidden>取消提取</button
+            ><span id="selected"></span>
+          </div>
+        </div>
+        <nav><button id="prev">上一页</button><span id="range"></span><button id="next">下一页</button></nav>
+        <div class="scroll">
+          <table id="files">
+            <thead></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <aside id="detail" hidden>
+          <div class="toolbar">
+            <h2 id="detailTitle">条目详情</h2>
+            <button id="locate">在目录树定位</button><button id="closeDetail">关闭详情</button>
+          </div>
+          <div id="detailBody"></div>
+        </aside>
+      </section>
+      <dialog id="password">
+        <form method="dialog">
+          <h2>输入容器密钥</h2>
+          <p id="keyMessage"></p>
+          <label>Base64 AES-256 <input id="key" type="password" autocomplete="off" /></label>
+          <p><button value="cancel">取消</button> <button value="ok">打开</button></p>
+        </form>
+      </dialog>
+      <footer><a href="https://github.com/jashking/UnrealPakViewer">关于 UnrealPakViewer · 上游项目</a></footer>
+    </main>
+    <script src="./PakViewerWeb.js"></script>
+    <script type="module" src="./viewer.js"></script>
+  </body>
 </html>

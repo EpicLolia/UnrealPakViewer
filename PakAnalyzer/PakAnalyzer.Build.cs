@@ -6,6 +6,12 @@ public class PakAnalyzer : ModuleRules
 {
 	public PakAnalyzer(ReadOnlyTargetRules Target) : base(Target)
 	{
+		if (Target.Platform.ToString() == "Wasm")
+			{
+			PrivateIncludePaths.Add(System.IO.Path.Combine(EngineDirectory, "Source/Runtime/Core/Internal"));
+			PrivateIncludePaths.Add(System.IO.Path.Combine(EngineDirectory, "Source/Runtime/AssetRegistry/Private"));
+		}
+
 		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
 
 		PrivateDependencyModuleNames.AddRange(

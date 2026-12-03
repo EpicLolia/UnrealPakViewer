@@ -67,11 +67,13 @@ bool FIoStoreAnalyzer::LoadPakFiles(const TArray<FString>& InPakPaths, const TAr
 	if (!InitializeReaders(UcasFiles, DefaultAESKeys))
 	{
 		UE_LOG(LogPakAnalyzer, Error, TEXT("Read iostore files failed!"));
+		return false;
 	}
 
 	if (StoreContainers.Num() <= 0)
 	{
 		UE_LOG(LogPakAnalyzer, Error, TEXT("Read iostore files failed! Create containers failed!"));
+		return false;
 	}
 
 	// Make tree roots
@@ -117,9 +119,9 @@ bool FIoStoreAnalyzer::LoadPakFiles(const TArray<FString>& InPakPaths, const TAr
 				}
 
 				PakFileSummaries[Package.ContainerIndex]->FileCount += 1;
+				FileToPackageIndex.Add(ResultEntry.Get(), i);
 			}
 
-			FileToPackageIndex.Add(FullPath, i);
 			if (!Package.DefaultClassName.IsNone())
 			{
 				DefaultClassMap.Add(Package.PackageName, Package.DefaultClassName);
@@ -150,7 +152,7 @@ void FIoStoreAnalyzer::ExtractFiles(const FString& InOutputPath, TArray<FPakFile
 	TArray<int32> Packages;
 	for (FPakFileEntryPtr File : InFiles)
 	{
-		const int32* Index = FileToPackageIndex.Find(TEXT("/") / File->Path);
+		const int32* Index = FileToPackageIndex.Find(File.Get());
 		if (Index)
 		{
 			PendingExtracePackages.AddUnique(*Index);
@@ -173,7 +175,7 @@ void FIoStoreAnalyzer::CancelExtract()
 
 void FIoStoreAnalyzer::SetExtractThreadCount(int32 InThreadCount)
 {
-
+	ExtractThreadCount = FMath::Clamp(InThreadCount, 1, FPlatformMisc::NumberOfCoresIncludingHyperthreads());
 }
 
 void FIoStoreAnalyzer::Reset()
@@ -192,7 +194,7 @@ void FIoStoreAnalyzer::Reset()
 	//	Container.Reader.Reset();
 	//}
 
-	//StoreContainers.Empty();
+	StoreContainers.Empty();
 	PackageInfos.Empty();
 	FileToPackageIndex.Empty();
 
@@ -380,7 +382,7 @@ bool FIoStoreAnalyzer::InitializeReaders(const TArray<FString>& InPaks, const TA
 		if (!Reader.IsValid())
 		{
 			UE_LOG(LogPakAnalyzer, Warning, TEXT("Failed to read container '%s'"), *ContainerFilePath);
-			continue;
+			return false;
 		}
 
 		FContainerInfo Info;
@@ -389,6 +391,7 @@ bool FIoStoreAnalyzer::InitializeReaders(const TArray<FString>& InPaks, const TA
 		Info.Id = Info.Reader->GetContainerId();
 		Info.EncryptionKeyGuid = Info.Reader->GetEncryptionKeyGuid();
 		Info.Summary.MountPoint = Info.Reader->GetDirectoryIndexReader().GetMountPoint();
+		Info.Summary.PakInfo.Version = int32(Info.Reader->GetVersion());
 		EIoContainerFlags Flags = Info.Reader->GetContainerFlags();
 		Info.bCompressed = bool(Flags & EIoContainerFlags::Compressed);
 		Info.bEncrypted = bool(Flags & EIoContainerFlags::Encrypted);
@@ -538,18 +541,16 @@ bool FIoStoreAnalyzer::InitializeReaders(const TArray<FString>& InPaks, const TA
 		if (PackageInfo.ChunkType == EIoChunkType::ExportBundleData)
 		{
 			FIoReadOptions ReadOptions;
+			ReadOptions.SetRange(0, sizeof(FZenPackageSummary));
 			TIoStatusOr<FIoBuffer> IoBuffer = Reader->Read(PackageInfo.ChunkId, ReadOptions);
-
+			if (!IoBuffer.IsOk() || IoBuffer.ValueOrDie().DataSize() < sizeof(FZenPackageSummary)) return;
+			const uint32 HeaderSize = reinterpret_cast<const FZenPackageSummary*>(IoBuffer.ValueOrDie().Data())->HeaderSize;
+			if (HeaderSize < sizeof(FZenPackageSummary) || HeaderSize > PackageInfo.ChunkInfo.Size) return;
+			ReadOptions.SetRange(0, HeaderSize);
+			IoBuffer = Reader->Read(PackageInfo.ChunkId, ReadOptions);
+			if (!IoBuffer.IsOk() || IoBuffer.ValueOrDie().DataSize() != HeaderSize) return;
 			const uint8* PackageSummaryData = IoBuffer.ValueOrDie().Data();
 			const FZenPackageSummary* PackageSummary = reinterpret_cast<const FZenPackageSummary*>(PackageSummaryData);
-			if (PackageSummary->HeaderSize > IoBuffer.ValueOrDie().DataSize())
-			{
-				ReadOptions.SetRange(0, PackageSummary->HeaderSize);
-				IoBuffer = Reader->Read(PackageInfo.ChunkId, ReadOptions);
-				PackageSummaryData = IoBuffer.ValueOrDie().Data();
-				PackageSummary = reinterpret_cast<const FZenPackageSummary*>(PackageSummaryData);
-			}
-
 			TArrayView<const uint8> HeaderDataView(PackageSummaryData + sizeof(FZenPackageSummary), PackageSummary->HeaderSize - sizeof(FZenPackageSummary));
 			FMemoryReaderView HeaderDataReader(HeaderDataView);
 
@@ -576,7 +577,8 @@ bool FIoStoreAnalyzer::InitializeReaders(const TArray<FString>& InPaks, const TA
 				PackageNameMap = LoadNameBatch(HeaderDataReader);
 			}
 
-			PackageInfo.CookedHeaderSize = PackageSummary->_Unused; // Was CookedHeaderSize;
+			if (!PackageNameMap.IsValidIndex(PackageSummary->Name.GetIndex())) return;
+			PackageInfo.CookedHeaderSize = PackageSummary->HeaderSize;
 			PackageInfo.PackageName = PackageNameMap[PackageSummary->Name.GetIndex()].ToName(PackageSummary->Name.GetNumber());
 			PackageInfo.ImportedPublicExportHashes = MakeArrayView<const uint64>(reinterpret_cast<const uint64*>(PackageSummaryData + PackageSummary->ImportedPublicExportHashesOffset), (PackageSummary->ImportMapOffset - PackageSummary->ImportedPublicExportHashesOffset) / sizeof(uint64));
 			
@@ -620,7 +622,7 @@ bool FIoStoreAnalyzer::InitializeReaders(const TArray<FString>& InPaks, const TA
 			AssetPackageSummary.Tag = PACKAGE_FILE_TAG;
 			//AssetPackageSummary.PackageFlags = PackageSummary->PackageFlags;
 			AssetPackageSummary.SetPackageFlags(PackageSummary->PackageFlags);
-			AssetPackageSummary.TotalHeaderSize = PackageSummary->_Unused; // was CookedHeaderSize;
+			AssetPackageSummary.TotalHeaderSize = PackageSummary->HeaderSize;
 
 			// FNames
 			PackageInfo.AssetSummary->Names.SetNum(PackageNameMap.Num());
@@ -910,7 +912,7 @@ bool FIoStoreAnalyzer::InitializeReaders(const TArray<FString>& InPaks, const TA
 			}
 			else
 			{
-				DependencyPackage->PackageName = *FString::Printf(TEXT("Missing package: 0x%X, may be in other ucas!"), PackageInfo.DependencyPackages[i].ValueForDebugging());
+				DependencyPackage->PackageName = *FString::Printf(TEXT("Missing package: %s, may be in other ucas!"), *LexToString(PackageInfo.DependencyPackages[i]));
 			}
 
 			PackageInfo.AssetSummary->DependencyList[i] = DependencyPackage;
@@ -946,6 +948,14 @@ bool FIoStoreAnalyzer::PreLoadIoStore(const FString& InTocPath, const FString& I
 {
 	IPlatformFile& PlatformFile = IPlatformFile::GetPlatformPhysical();
 
+#if PLATFORM_WASM
+    FIoStoreTocResourceInfo TocResource;
+    if (!FIoStoreTocResource::Read(*InTocPath, EIoStoreTocReadOptions::ReadAll, TocResource).IsOk())
+        return false;
+    TocResource.TocFileSize = PlatformFile.FileSize(*InTocPath);
+    const auto& Header = TocResource.Header;
+    const auto& ChunkOffsetLengthsArray = TocResource.ChunkOffsetLengths;
+#else
 	TUniquePtr<IFileHandle>	TocFileHandle(PlatformFile.OpenRead(*InTocPath, /* allowwrite */ false));
 	if (!TocFileHandle.IsValid())
 	{
@@ -1117,12 +1127,14 @@ bool FIoStoreAnalyzer::PreLoadIoStore(const FString& InTocPath, const FString& I
 		Header.PartitionSize = MAX_uint64;
 	}
 
+#endif
 	bool bShouldLoad = true;
 	if (Header.EncryptionKeyGuid.IsValid() || EnumHasAnyFlags(Header.ContainerFlags, EIoContainerFlags::Encrypted))
 	{
 		OutDecryptKey = InDefaultAESKey;
 		FAES::FAESKey AESKey;
 
+		if (ChunkOffsetLengthsArray.IsEmpty() || TocResource.ChunkMetas.IsEmpty()) return false;
 		bShouldLoad = InDefaultAESKey.IsEmpty() ? false : TryDecryptIoStore(TocResource, ChunkOffsetLengthsArray[0], TocResource.ChunkMetas[0], InCasPath, InDefaultAESKey, AESKey);
 
 		if (!bShouldLoad)
@@ -1165,28 +1177,26 @@ bool FIoStoreAnalyzer::TryDecryptIoStore(const FIoStoreTocResourceInfo& TocResou
 	TArray<uint8> DecodedBuffer;
 	if (!FBase64::Decode(InKey, DecodedBuffer))
 	{
-		UE_LOG(LogPakAnalyzer, Error, TEXT("AES encryption key base64[%s] is not base64 format!"), *InKey);
-		FPakAnalyzerDelegates::OnLoadPakFailed.ExecuteIfBound(FString::Printf(TEXT("AES encryption key[%s] is not base64 format!"), *InKey));
+		UE_LOG(LogPakAnalyzer, Error, TEXT("AES encryption key is not base64 format!"));
+		FPakAnalyzerDelegates::OnLoadPakFailed.ExecuteIfBound(TEXT("AES encryption key is not base64 format!"));
 		return false;
 	}
 
 	// Error checking
 	if (DecodedBuffer.Num() != FAES::FAESKey::KeySize)
 	{
-		UE_LOG(LogPakAnalyzer, Error, TEXT("AES encryption key base64[%s] can not decode to %d bytes long!"), *InKey, FAES::FAESKey::KeySize);
-		FPakAnalyzerDelegates::OnLoadPakFailed.ExecuteIfBound(FString::Printf(TEXT("AES encryption key base64[%s] can not decode to %d bytes long!"), *InKey, FAES::FAESKey::KeySize));
+		UE_LOG(LogPakAnalyzer, Error, TEXT("AES encryption key can not decode to %d bytes long!"), FAES::FAESKey::KeySize);
+		FPakAnalyzerDelegates::OnLoadPakFailed.ExecuteIfBound(FString::Printf(TEXT("AES encryption key can not decode to %d bytes long!"), FAES::FAESKey::KeySize));
 		return false;
 	}
 
 	FMemory::Memcpy(AESKey.Key, DecodedBuffer.GetData(), FAES::FAESKey::KeySize);
+	if (!AESKey.IsValid()) return false;
 
 	IPlatformFile& PlatformFile = IPlatformFile::GetPlatformPhysical();
-	TUniquePtr<IAsyncReadFileHandle> CasFileHandle(PlatformFile.OpenAsyncRead(*InCasPath));
-	if (!CasFileHandle.IsValid())
-	{
-		UE_LOG(LogPakAnalyzer, Error, TEXT("Preload toc file failed! Open ucas failed! Path: %s."), *InCasPath);
-		return false;
-	}
+	TUniquePtr<IFileHandle> Partition;
+	int32 CurrentPartition = INDEX_NONE;
+	const uint64 PartitionSize = TocResource.Header.PartitionSize ? TocResource.Header.PartitionSize : MAX_uint64;
 
 	TArray<uint8> CompressedBuffer;
 	TArray<uint8> UncompressedBuffer;
@@ -1215,10 +1225,16 @@ bool FIoStoreAnalyzer::TryDecryptIoStore(const FIoStoreTocResourceInfo& TocResou
 			UncompressedBuffer.SetNumUninitialized(UncompressedSize);
 		}
 
-		TUniquePtr<IAsyncReadRequest> ReadRequest(CasFileHandle->ReadRequest(CompressionBlock.GetOffset(), RawSize, AIOP_Normal, nullptr, CompressedBuffer.GetData()));
+		const int32 PartitionIndex = int32(CompressionBlock.GetOffset() / PartitionSize);
+		if (CurrentPartition != PartitionIndex)
 		{
-			ReadRequest->WaitCompletion();
+			const FString Path = PartitionIndex == 0 ? InCasPath :
+				FPaths::GetPath(InCasPath) / FString::Printf(TEXT("%s_s%d.ucas"), *FPaths::GetBaseFilename(InCasPath), PartitionIndex);
+			Partition.Reset(PlatformFile.OpenRead(*Path));
+			if (!Partition) return false;
+			CurrentPartition = PartitionIndex;
 		}
+		if (!Partition->Seek(CompressionBlock.GetOffset() % PartitionSize) || !Partition->Read(CompressedBuffer.GetData(), RawSize)) return false;
 
 		FAES::DecryptData(CompressedBuffer.GetData(), RawSize, AESKey);
 
@@ -1280,40 +1296,7 @@ bool FIoStoreAnalyzer::FillPackageInfo(const FIoStoreTocResourceInfo& TocResourc
 		OutPackageInfo.CompressionBlockCount += 1;
 	}
 
-	int32 Index = INDEX_NONE;
-
-	// First, try to find the chunk using the Perfect Hash system
-	if (TocResource.ChunkPerfectHashSeeds.Num() > 0)
-	{
-		int32 Seed = FIoStoreTocResourceInfo::HashChunkIdWithSeed(OutPackageInfo.ChunkId, TocResource.ChunkPerfectHashSeeds);
-		Index = TocResource.ChunkPerfectHashSeeds.IsValidIndex(Seed) ? Seed : INDEX_NONE;
-	}
-
-	// If the perfect hash lookup fails, fallback to a linear search
-	if (Index == INDEX_NONE)
-	{
-		int32 FallbackIndex = INDEX_NONE;
-		for (int32 i = 0; i < TocResource.ChunkIds.Num(); ++i)
-		{
-			if (TocResource.ChunkIds[i] == OutPackageInfo.ChunkId)
-			{
-				FallbackIndex = i;
-				break;
-			}
-		}
-
-		if (FallbackIndex != INDEX_NONE)
-		{
-			Index = FallbackIndex;
-		}
-	}
-
-	// Check if the index is valid and assign the chunk hash
-	if (Index != INDEX_NONE && TocResource.ChunkMetas.IsValidIndex(Index))
-	{
-		OutPackageInfo.ChunkHash = LexToString(TocResource.ChunkMetas[Index].ChunkHash);
-	}
-
+	OutPackageInfo.ChunkHash = LexToString(OutPackageInfo.ChunkInfo.ChunkHash);
 	return true;
 }
 
@@ -1323,7 +1306,7 @@ void FIoStoreAnalyzer::OnExtractFiles()
 	TAtomic<int32> TotalCompleteCount{ 0 };
 	const int32 TotalTotalCount = PendingExtracePackages.Num();
 
-	ParallelFor(PendingExtracePackages.Num(), [this, TotalTotalCount, &TotalErrorCount, &TotalCompleteCount](int32 Index)
+	auto ExtractOne = [this, TotalTotalCount, &TotalErrorCount, &TotalCompleteCount](int32 Index)
 	{
 		if (IsStopExtract)
 		{
@@ -1415,6 +1398,14 @@ void FIoStoreAnalyzer::OnExtractFiles()
 		}
 
 		UpdateExtractProgress(TotalTotalCount, TotalCompleteCount, TotalErrorCount);
+	};
+	const int32 Workers = FMath::Min(ExtractThreadCount, TotalTotalCount);
+	ParallelFor(Workers, [&](int32 Worker)
+	{
+		for (int32 Index = Worker; Index < TotalTotalCount && !IsStopExtract; Index += Workers)
+		{
+			ExtractOne(Index);
+		}
 	}, EParallelForFlags::Unbalanced);
 }
 

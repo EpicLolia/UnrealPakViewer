@@ -69,8 +69,68 @@ bool FBaseAnalyzer::LoadAssetRegistry(const FString& InRegristryPath)
 	return true;
 }
 
+#if PLATFORM_WASM && !WITH_EDITORONLY_DATA
+#include "AssetRegistryArchive.h"
+
+namespace
+{
+// Unfiltered development registries include an extra FName per asset. The
+// runtime FAssetData serializer omits it at compile time. Walk each record
+// with UE's versioned reader and compact only these fields before normal load.
+class FDevelopmentRegistryReader : public FAssetRegistryReader
+{
+public:
+	using FAssetRegistryReader::FAssetRegistryReader;
+	TArray<TPair<int32, int32>> OuterNames;
+	void SerializeTagsAndBundlesOldVersion(FAssetData& Asset, FAssetRegistryVersion::Type Version)
+	{
+		const int32 Start = Tell();
+		FName Outer;
+		*this << Outer;
+		OuterNames.Emplace(Start, Tell());
+		FAssetRegistryReader::SerializeTagsAndBundlesOldVersion(Asset, Version);
+	}
+};
+
+bool PrepareDevelopmentRegistry(FArrayReader& Bytes)
+{
+	FAssetRegistryHeader Header;
+	Header.SerializeHeader(Bytes);
+	if (!Header.bFilterEditorOnlyData && Header.Version >= FAssetRegistryVersion::RemoveAssetPathFNames)
+	{
+		if (Header.Version > FAssetRegistryVersion::LatestVersion) return false;
+		FDevelopmentRegistryReader Reader(Bytes, nullptr, {}, 0, Header);
+		int32 Count = 0;
+		static_cast<FArchive&>(Reader) << Count;
+		if (Count < 0 || Count > Bytes.Num() / 16) return false;
+		for (int32 Index = 0; Index < Count && !Reader.IsError(); ++Index)
+		{
+			FAssetData Data;
+			Data.SerializeForCacheOldVersion(Reader, Header.Version);
+		}
+		if (Reader.IsError() || Bytes.IsError()) return false;
+		int32 Src = 0, Dst = 0;
+		for (const auto& Range : Reader.OuterNames)
+		{
+			const int32 Length = Range.Key - Src;
+			FMemory::Memmove(Bytes.GetData() + Dst, Bytes.GetData() + Src, Length);
+			Dst += Length;
+			Src = Range.Value;
+		}
+		FMemory::Memmove(Bytes.GetData() + Dst, Bytes.GetData() + Src, Bytes.Num() - Src);
+		Bytes.SetNum(Bytes.Num() - Src + Dst);
+	}
+	Bytes.Seek(0);
+	return !Bytes.IsError();
+}
+}
+#endif
+
 bool FBaseAnalyzer::LoadAssetRegistry(FArrayReader& InData)
 {
+#if PLATFORM_WASM && !WITH_EDITORONLY_DATA
+	if (!PrepareDevelopmentRegistry(InData)) return false;
+#endif
 	FAssetRegistrySerializationOptions LoadOptions;
 	LoadOptions.bSerializeDependencies = true;
 	LoadOptions.bSerializeSearchableNameDependencies = true;
@@ -430,17 +490,12 @@ FName FBaseAnalyzer::GetAssetClass(const FString& InFilename, FName InPackagePat
 	FName AssetClass = *FPaths::GetExtension(InFilename);
 	if (AssetRegistryState.IsValid())
 	{
-		TArray<FAssetData const* const> AssetDataArray;
-		AssetRegistryState->EnumerateAssetsByPackageName(InPackagePath, [&AssetDataArray](const FAssetData* AssetData)
-		{
-			AssetDataArray.Add(AssetData);
-			return true;
-		});
-		if (AssetDataArray.Num() > 0)
+		AssetRegistryState->EnumerateAssetsByPackageName(InPackagePath, [&](const FAssetData* AssetData)
 		{
 			bFoundClassInRegistry = true;
 			AssetClass = AssetData->AssetClassPath.GetAssetName();
-		}
+			return false;
+		});
 	}
 	
 	if (!bFoundClassInRegistry)

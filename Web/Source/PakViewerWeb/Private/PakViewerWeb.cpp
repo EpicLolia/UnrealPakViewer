@@ -2,8 +2,6 @@
 #include <emscripten/emscripten.h>
 #include <cstdio>
 
-// Core requires a project name in monolithic builds. This reader has no EngineLoop.
-TCHAR GInternalProjectName[64] = TEXT("PakViewerWeb");
 
 // Each call consumes bytes copied by the SDK. No session, file handle or JS object is retained.
 namespace
@@ -55,5 +53,3 @@ extern "C"
         return Result;
     }
 }
-
-int main() { return 0; }
